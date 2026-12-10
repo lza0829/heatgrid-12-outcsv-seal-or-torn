@@ -18,6 +18,7 @@ const STEPS = [
   ["/cap", "帽内校核"],
   ["/walls", "边壁设定"],
   ["/spots", "热斑清单"],
+  ["/seal", "封口听边"],
   ["/sanitize", "访存巡检"],
   ["/pass", "通关并表"],
   ["/howto", "使用须知"],
@@ -114,15 +115,104 @@ function LoadPage() {
 
 function SlicePage() {
   const { data, err, busy, load } = usePage("/api/profile", "POST");
+  const [sampleBusy, setSampleBusy] = useState("");
+  const [sample, setSample] = useState(null);
+  const [sampleErr, setSampleErr] = useState("");
+
+  const takeSample = useCallback(async (fixture) => {
+    setSampleBusy(fixture);
+    setSampleErr("");
+    try {
+      const d = await api("/api/profile", {
+        method: "POST",
+        body: JSON.stringify({ fixture }),
+      });
+      setSample(d);
+    } catch (e) {
+      setSampleErr(String(e.message || e));
+    } finally {
+      setSampleBusy("");
+    }
+  }, []);
+
   return (
-    <Sheet
-      title="截面读数"
-      data={data}
-      err={err}
-      busy={busy}
-      onRun={load}
-      runLabel="推进并取样"
-    />
+    <>
+      <Sheet
+        title="截面读数"
+        data={data}
+        err={err || sampleErr}
+        busy={busy}
+        onRun={load}
+        runLabel="推进并取样"
+      />
+      <article className="sheet">
+        <div className="sheet-head">
+          <h1>半截样张</h1>
+          {sample && (
+            <span className={`verdict ${sample.ok ? "pass" : "fail"}`}>
+              {sample.seal_readable ? "可读·当截面" : "非成品·半截不作合法截面"}
+            </span>
+          )}
+        </div>
+        <p className="lead">
+          前段（靠前掐断）与后段（靠后掐断）两笔：截面页对“半截是否成品”的判定须跟听边，
+          且与帽内灯、并表过灭同一档。
+        </p>
+        <div className="actions">
+          <button
+            type="button"
+            disabled={!!sampleBusy}
+            onClick={() => takeSample("out_cut_front")}
+          >
+            {sampleBusy === "out_cut_front" ? "推进中…" : "取前段掐断样张"}
+          </button>
+          <button
+            type="button"
+            disabled={!!sampleBusy}
+            onClick={() => takeSample("out_cut_back")}
+          >
+            {sampleBusy === "out_cut_back" ? "推进中…" : "取后段掐断样张"}
+          </button>
+        </div>
+        {sample && (
+          <>
+            <p className="lead">{sample.summary}</p>
+            {!!sample.lines?.length && (
+              <ol className="facts">
+                {sample.lines.map((line, i) => (
+                  <li key={i}>
+                    <span className="idx">{String(i + 1).padStart(2, "0")}</span>
+                    <span>{line}</span>
+                  </li>
+                ))}
+              </ol>
+            )}
+            {sample.table?.headers ? (
+              <table className="grid-table">
+                <thead>
+                  <tr>
+                    {sample.table.headers.map((h) => (
+                      <th key={h}>{h}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {(sample.table.rows || []).map((row, i) => (
+                    <tr key={i}>
+                      {row.map((cell, j) => (
+                        <td key={j}>{cell}</td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : (
+              <p className="memo">半截不作成品：本页不给半截样点表，避免拿半截充完成品。</p>
+            )}
+          </>
+        )}
+      </article>
+    </>
   );
 }
 
@@ -152,6 +242,99 @@ function SanitizePage() {
       onRun={load}
       runLabel="开检"
     />
+  );
+}
+
+function SealPage() {
+  const { data, err, busy, load } = usePage("/api/seal");
+  const [switching, setSwitching] = useState(false);
+  const [switchErr, setSwitchErr] = useState("");
+
+  const flip = useCallback(
+    async (face) => {
+      setSwitching(true);
+      setSwitchErr("");
+      try {
+        await api("/api/seal", { method: "POST", body: JSON.stringify({ face }) });
+        await load();
+      } catch (e) {
+        setSwitchErr(String(e.message || e));
+      } finally {
+        setSwitching(false);
+      }
+    },
+    [load]
+  );
+
+  const face = data?.seal?.face || data?.face;
+  const isTorn = face === "out_torn_ok";
+  const faceLabel = isTorn ? "前缀可读（out_torn_ok）" : "半截非法（out_sealed）";
+  const otherFace = isTorn ? "out_sealed" : "out_torn_ok";
+  const otherLabel = isTorn ? "半截非法" : "前缀可读";
+
+  return (
+    <article className="sheet">
+      <div className="sheet-head">
+        <h1>{data?.title || "封口听边"}</h1>
+        {data && (
+          <span className={`verdict ${data.ok ? "pass" : "fail"}`}>
+            {data.ok ? "本项过关" : "本项未过"}
+          </span>
+        )}
+      </div>
+      {(err || switchErr) && <p className="fault">{err || switchErr}</p>}
+      <p className="lead">{data?.summary || (busy ? "正在取数…" : "尚未取数")}</p>
+      <p className="lead">
+        当前听边：<strong>{faceLabel}</strong>
+        {". "}
+        {isTorn
+          ? "已写出的前缀行可当合法截面，参与帽内与并表。"
+          : "未封口表不得当合法截面，帽内与并表灭灯，截面页不拿半截充成品。"}
+      </p>
+      {!!data?.lines?.length && (
+        <ol className="facts">
+          {data.lines.map((line, i) => (
+            <li key={i}>
+              <span className="idx">{String(i + 1).padStart(2, "0")}</span>
+              <span>{line}</span>
+            </li>
+          ))}
+        </ol>
+      )}
+      {data?.report && <div className="memo">{data.report}</div>}
+      {data?.table?.headers && (
+        <table className="grid-table">
+          <thead>
+            <tr>
+              {data.table.headers.map((h) => (
+                <th key={h}>{h}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {(data.table.rows || []).map((row, i) => (
+              <tr key={i}>
+                {row.map((cell, j) => (
+                  <td key={j}>{cell}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      <div className="actions">
+        <button
+          type="button"
+          disabled={busy || switching}
+          onClick={() => flip(otherFace)}
+        >
+          {switching ? "换面中…" : `换面到 ${otherLabel}`}
+        </button>
+        <button type="button" className="ghost" disabled={busy || switching} onClick={load}>
+          {busy ? "读取中…" : "重新读取"}
+        </button>
+      </div>
+    </article>
   );
 }
 
@@ -202,6 +385,7 @@ export default function App() {
           <Route path="/cap" element={<CapPage />} />
           <Route path="/walls" element={<WallsPage />} />
           <Route path="/spots" element={<SpotsPage />} />
+          <Route path="/seal" element={<SealPage />} />
           <Route path="/sanitize" element={<SanitizePage />} />
           <Route path="/pass" element={<PassPage />} />
           <Route path="/howto" element={<HowtoPage />} />

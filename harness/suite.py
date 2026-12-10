@@ -53,6 +53,9 @@ def _parse_solve_stdout(text: str) -> dict[str, Any]:
     cap = None
     summary = ""
     lines: list[str] = []
+    seal_face = None
+    out_seal = None
+    seal_readable = None
     for ln in text.splitlines():
         if ln.startswith("OK="):
             ok = ln.split("=", 1)[1].strip() == "1"
@@ -68,6 +71,12 @@ def _parse_solve_stdout(text: str) -> dict[str, Any]:
                 pass
         elif ln.startswith("SUMMARY="):
             summary = ln.split("=", 1)[1].strip()
+        elif ln.startswith("SEAL_FACE="):
+            seal_face = ln.split("=", 1)[1].strip()
+        elif ln.startswith("OUT_SEAL_READABLE="):
+            seal_readable = ln.split("=", 1)[1].strip() == "1"
+        elif ln.startswith("OUT_SEAL="):
+            out_seal = ln.split("=", 1)[1].strip()
         elif ln.startswith("LINE="):
             lines.append(ln.split("=", 1)[1].strip())
     return {
@@ -76,10 +85,43 @@ def _parse_solve_stdout(text: str) -> dict[str, Any]:
         "err_cap": cap,
         "summary": summary,
         "lines": lines,
+        "seal_face": seal_face,
+        "out_seal": out_seal,
+        "seal_readable": seal_readable,
     }
 
 
-def run_solve(bin_path: Path | None = None) -> dict[str, Any]:
+def _seal_module():
+    try:
+        from harness import out_seal as osm  # type: ignore
+    except ImportError:
+        from . import out_seal as osm  # type: ignore
+    return osm
+
+
+def _seal_face() -> str:
+    try:
+        return _seal_module().get_face()
+    except Exception:
+        return "out_sealed"
+
+
+def _half_state(face: str) -> dict[str, Any] | None:
+    """跑一笔前段掐断样张，取与听边同档的“半截是否成品”判定，供截面/帽内页贴边。"""
+    try:
+        osm = _seal_module()
+        if not (FIX / "out_cut_front" / "reference.csv").exists():
+            osm._ensure_fixtures()  # 冷仓初次取数前补齐掐断夹具
+        if not (FIX / "out_cut_front" / "reference.csv").exists():
+            return None
+        return osm.run_one("out_cut_front", face=face)
+    except Exception:
+        return None
+
+
+def run_solve(bin_path: Path | None = None, fixture: str | None = None) -> dict[str, Any]:
+    """推进并读截面。fixture 为空时读根基准；给夹具名（如 out_cut_front）时
+    直接推进该夹具，用于让截面页当场展示“半截是否成品”的听边判定。"""
     RUNS.mkdir(parents=True, exist_ok=True)
     build = _ensure_built()
     if not build["ok"]:
@@ -90,36 +132,64 @@ def run_solve(bin_path: Path | None = None) -> dict[str, Any]:
             "ok": False,
         }
     bin_path = bin_path or (BUILD / "normal" / "heat_solve")
-    out_csv = RUNS / "out.csv"
-    cap = _err_cap()
+    fdir = FIX if not fixture else FIX / fixture
+    if fixture and not (fdir / "reference.csv").exists():
+        try:
+            _seal_module()._ensure_fixtures()
+        except Exception:
+            pass
+    out_csv = RUNS / (f"{fixture or 'out'}.csv" if fixture else "out.csv")
+    cap_raw = _read_text(fdir / "err_cap.txt").strip() or "0.001"
+    cap = float(cap_raw)
+    face = _seal_face()
     proc = subprocess.run(
         [
             str(bin_path),
-            str(FIX / "grid_spec.txt"),
-            str(FIX / "boundary.txt"),
-            str(FIX / "sources.txt"),
-            str(FIX / "reference.csv"),
+            str(fdir / "grid_spec.txt"),
+            str(fdir / "boundary.txt"),
+            str(fdir / "sources.txt"),
+            str(fdir / "reference.csv"),
             str(out_csv),
             str(cap),
+            face,
         ],
         cwd=str(ROOT),
         capture_output=True,
         text=True,
         timeout=120,
+        env={**os.environ, "HEATGRID_ROOT": str(ROOT)},
     )
     parsed = _parse_solve_stdout(proc.stdout)
     lines = list(parsed["lines"])
     if proc.stderr.strip():
         lines.extend([ln for ln in proc.stderr.splitlines() if ln.strip()][-6:])
+    # 截面页的判定跟听边：完整封口表恒可读；半截表只在“前缀可读”档可当截面。
+    readable = bool(parsed.get("seal_readable")) or parsed.get("out_seal") == "sealed"
     if parsed["ok"] is None:
         ok = proc.returncode == 0
     else:
         ok = bool(parsed["ok"]) and proc.returncode in (0, 1)
+    ok = ok and readable
     summary = parsed["summary"] or ("推进完成" if ok else "推进失败")
+    # 根基准截面页贴一笔前段掐断样张的同一判定，明示“半截是否成品”跟听边。
+    half = None if fixture else _half_state(parsed.get("seal_face") or face)
+    half_lines: list[str] = []
+    if half is not None:
+        verdict = "可读（前缀当截面）" if half["profile_readable"] else "非成品（半截不作合法截面）"
+        half_lines.append(
+            f"半截样张（前段掐断 {half.get('complete_rows', '?')}/{half.get('ny', '?')} 行）：{verdict}，"
+            f"帽内灯={'亮' if half['cap_lamp'] else '灭'}，并表={'过' if half['merge_lamp'] else '灭'}"
+        )
+    if fixture:
+        seal_note = (
+            f"本页按 {fixture} 推进：封口={parsed.get('out_seal')}，"
+            f"截面判定={'可读' if readable else '非成品'}，与帽内/并表同档"
+        )
+        half_lines.append(seal_note)
     return {
         "title": "截面读数",
         "summary": summary,
-        "lines": lines
+        "lines": (lines + half_lines)
         or [
             f"退出码 {proc.returncode}",
             f"输出表 {out_csv.name}" if out_csv.exists() else "未见输出表",
@@ -127,7 +197,13 @@ def run_solve(bin_path: Path | None = None) -> dict[str, Any]:
         "ok": ok,
         "max_abs_err": parsed.get("max_abs_err"),
         "err_cap": parsed.get("err_cap") or cap,
-        "table": _profile_table(out_csv),
+        # 半截不作成品时不给样点表，避免截面页拿半截样点充完成品。
+        "table": _profile_table(out_csv) if readable else None,
+        "seal_face": parsed.get("seal_face") or face,
+        "out_seal": parsed.get("out_seal"),
+        "seal_readable": readable,
+        "fixture": fixture or "",
+        "half": half,
     }
 
 
@@ -167,16 +243,26 @@ def error_view() -> dict[str, Any]:
     max_err = result.get("max_abs_err")
     cap = result.get("err_cap") or _err_cap()
     ok = bool(result.get("ok")) and max_err is not None and max_err <= float(cap)
+    half = result.get("half") or {}
+    half_ok = bool(half.get("cap_lamp")) if half else None
     lines = [
         f"最大绝对误差 {max_err if max_err is not None else '未知'}",
         f"误差帽 {cap}",
     ]
+    if half:
+        verdict = "可读" if half.get("profile_readable") else "非成品"
+        # 帽内灯对半截的过灭与截面页同一判定，同一行明示，避免两页打架。
+        lines.append(
+            f"半截样张帽内灯={'亮' if half_ok else '灭'}（截面判定：{verdict}，同听边）"
+        )
     lines.extend(result.get("lines") or [])
     return {
         "title": "帽内校核",
         "summary": "误差压在帽内" if ok else "误差超帽或求解未完成",
-        "lines": lines[:10],
+        "lines": lines[:12],
         "ok": ok,
+        "cap_lamp": half_ok,
+        "half": half,
     }
 
 
@@ -282,6 +368,36 @@ def dual_slot_view() -> dict[str, Any]:
     return ds.run_dual(a, b)
 
 
+def out_seal_view() -> dict[str, Any]:
+    """12-seal 输出截面封口听边（out_sealed | out_torn_ok）。
+
+    复用 harness.out_seal 的同一套冷进程可验证逻辑：掐断两笔 + 完整封口对照。
+    该视图的 ok 表示“截面判定与帽内灯、并表过灭严格同档且贴听边”；掐断
+    并表灯本身在载荷 seal.batch_lamp 与 lines 中如实亮灭。
+    """
+    try:
+        return _seal_module().out_seal_view()
+    except Exception as e:  # 缺构建/夹具时给出可读失败页而非崩页
+        return {
+            "title": "封口听边",
+            "summary": f"封口听边不可用：{e}",
+            "lines": [str(e)],
+            "ok": False,
+        }
+
+
+def set_seal_face_view(face: str) -> dict[str, Any]:
+    try:
+        return _seal_module().set_face_view(face)
+    except Exception as e:
+        return {
+            "title": "封口听边",
+            "summary": f"切换失败：{e}",
+            "lines": [str(e)],
+            "ok": False,
+        }
+
+
 def batch_fields_view() -> dict[str, Any]:
     script = SCRIPTS / "run_batch_fields.sh"
     target = FIX / "batch_two_good_one_bad"
@@ -308,6 +424,21 @@ def suite_view() -> dict[str, Any]:
     bc = boundary_view()
     src = sources_view()
     mem = asan_view()
+    seal = out_seal_view()
+    seal_ok = bool(seal.get("ok"))
+    seal_payload = seal.get("seal") or {}
+    seal_batch = bool(seal_payload.get("batch_lamp"))
+    seal_face = seal_payload.get("face", "?")
+    profile_readable = bool(profile.get("seal_readable"))
+    half = profile.get("half") or {}
+    # 帽内灯与通关并表过灭跟同一判定：半截样张在截面页/帽内页必须给出同一结论。
+    if half:
+        half_readable = bool(half.get("profile_readable"))
+        half_cap = bool(half.get("cap_lamp"))
+        half_merge = bool(half.get("merge_lamp"))
+        profile_err_align = (half_readable == half_cap == half_merge)
+    else:
+        profile_err_align = bool(profile.get("ok")) == bool(err.get("ok"))
     checks = [
         ("场次装载", bool(grid.get("ok"))),
         ("截面读数", bool(profile.get("ok"))),
@@ -315,9 +446,23 @@ def suite_view() -> dict[str, Any]:
         ("边壁设定", bool(bc.get("ok"))),
         ("热斑清单", bool(src.get("ok"))),
         ("访存巡检", bool(mem.get("ok"))),
+        ("封口听边", seal_ok),
+        ("截面与帽内同判定", profile_err_align),
     ]
     ok = all(v for _, v in checks)
     lines = [f"{name} · {'过关' if v else '未过'}" for name, v in checks]
+    # 听边专项事实贴进并表页：当前面、掐断并表灯与两笔掐断形态，确保并表页本身贴边。
+    lines.append(
+        f"封口听边={seal_face}；掐断并表灯={'亮' if seal_batch else '灭'}"
+        "（随听边切换：可读面须前缀行真实过帽才亮，非法面半截不作成品即灭）"
+    )
+    lines.append(
+        f"截面可读={'是' if profile_readable else '否'}，与帽内灯同判定"
+        f"（{'一致' if profile_err_align else '不一致'}）"
+    )
+    for ln in (seal.get("lines") or []):
+        if ln.startswith(("out_cut_front", "out_cut_back", "通关并表灯")):
+            lines.append(f"[听边] {ln}")
     return {
         "title": "通关并表",
         "summary": "各步并表均过关" if ok else "并表未齐，尚有未过项",
@@ -327,9 +472,15 @@ def suite_view() -> dict[str, Any]:
             "headers": ["步骤", "结果"],
             "rows": [[n, "过关" if v else "未过"] for n, v in checks],
         },
-        "report": "误差压在帽内且访存巡检干净，边壁与热斑页与并表一致。"
-        if ok
-        else "帽内校核、访存巡检、边壁与热斑须同时过关，缺一则并表未齐。",
+        "report": (
+            "误差压在帽内、访存巡检干净，边壁与热斑页与并表一致；"
+            f"输出封口听边={seal_face}，前段/后段掐断两笔同形态且与听边互证，"
+            "截面判定与帽内灯、并表过灭同档，"
+            f"掐断并表灯{'亮' if seal_batch else '灭'}。"
+            if ok
+            else "帽内校核、访存巡检、边壁与热斑、封口听边须同时一致，缺一则并表未齐。"
+        ),
+        "seal": seal,
     }
 
 
@@ -342,6 +493,7 @@ def guide_view() -> dict[str, Any]:
             "截面读数看中行抽样",
             "帽内校核确认误差压在帽内",
             "边壁设定与热斑清单对照装载表",
+            "封口听边确认半截表对外听哪边（截面判定与帽内/并表同档）",
             "访存巡检须干净",
             "通关并表须全部过关",
         ],

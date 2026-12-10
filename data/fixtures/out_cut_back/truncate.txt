@@ -1,0 +1,3 @@
+# rows=完整前缀行数 cols=掐点当行列数
+rows 20
+cols 10
